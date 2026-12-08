@@ -314,7 +314,11 @@ const CARGOS_INICIALES = {
 function valorCargoEnMes(cargo, mesIndex) {
   const inicio = cargo.mesInicio || 0;
   if (mesIndex < inicio) return null;
-  if (cargo.cuotaTotal == null) return cargo.monto;
+  if (cargo.cuotaTotal == null) {
+    // Recurrente: si ese mes tiene un monto propio, se usa; si no, el monto base.
+    const ajuste = cargo.ajustes && cargo.ajustes[mesIndex];
+    return ajuste != null ? ajuste : cargo.monto;
+  }
   return mesIndex < inicio + cargo.cuotaTotal ? cargo.monto : null;
 }
 
@@ -428,12 +432,18 @@ export default function FinanzasFamiliares() {
 
         // Cargos de tarjeta
         const { data: cargosDb } = await supabase.from("cargos_tarjeta").select("*").order("orden");
+        const { data: ajustesDb } = await supabase.from("cargos_ajustes_mes").select("cargo_id, mes_index, monto");
+        const ajustesPorCargo = {};
+        (ajustesDb || []).forEach((a) => {
+          if (!ajustesPorCargo[a.cargo_id]) ajustesPorCargo[a.cargo_id] = {};
+          ajustesPorCargo[a.cargo_id][a.mes_index] = Number(a.monto);
+        });
         if (cargosDb && cargosDb.length > 0) {
           const agrupados = {};
           listaTarjetas.forEach((t) => (agrupados[t.id] = []));
           cargosDb.forEach((c) => {
             if (!agrupados[c.tarjeta_id]) agrupados[c.tarjeta_id] = [];
-            agrupados[c.tarjeta_id].push({ id: c.id, nombre: c.nombre, monto: Number(c.monto), cuotaTotal: c.cuota_total, mesInicio: Number.isFinite(Number(c.mes_inicio)) ? Number(c.mes_inicio) : 0 });
+            agrupados[c.tarjeta_id].push({ id: c.id, nombre: c.nombre, monto: Number(c.monto), cuotaTotal: c.cuota_total, mesInicio: Number.isFinite(Number(c.mes_inicio)) ? Number(c.mes_inicio) : 0, ajustes: ajustesPorCargo[c.id] || {} });
           });
           setCargosPorTarjeta(agrupados);
         } else {
@@ -454,6 +464,12 @@ export default function FinanzasFamiliares() {
 
         const { data: gastosDb } = await supabase.from("gastos_mensuales").select("*");
         let listaGastos = gastosDb || [];
+        const { data: ajustesGastosDb } = await supabase.from("gastos_ajustes_mes").select("gasto_id, mes_index, monto");
+        const ajustesPorGasto = {};
+        (ajustesGastosDb || []).forEach((a) => {
+          if (!ajustesPorGasto[a.gasto_id]) ajustesPorGasto[a.gasto_id] = {};
+          ajustesPorGasto[a.gasto_id][a.mes_index] = Number(a.monto);
+        });
 
         // Reparación automática: si falta alguna de las 4 tarjetas (por ejemplo, si
         // alguna vez se borró sin querer), la vuelve a crear.
@@ -483,6 +499,7 @@ export default function FinanzasFamiliares() {
               tarjetaId: g.tarjeta_id,
               categoriaId: g.categoria_id,
               pagado: g.pagado,
+              ajustes: ajustesPorGasto[g.id] || {},
             }))
           );
         }
@@ -838,7 +855,14 @@ export default function FinanzasFamiliares() {
   // "Pagado" es por mes: viene de la tabla pagos_mensuales (gasto_id + mes_index), no del gasto en sí.
   const [pagosPorMes, setPagosPorMes] = useState({}); // { "gastoId:mesIndex": true/false }
   const gastosMensuales = useMemo(
-    () => gastosBase.map((g) => ({ ...g, pagado: !!pagosPorMes[`${g.id}:${mesIndex}`] })),
+    () =>
+      gastosBase.map((g) => ({
+        ...g,
+        // Si ese mes tiene un monto propio (incluso 0) se usa ese; si no, el monto habitual.
+        montoBase: g.monto,
+        monto: g.ajustes && g.ajustes[mesIndex] != null ? g.ajustes[mesIndex] : g.monto,
+        pagado: !!pagosPorMes[`${g.id}:${mesIndex}`],
+      })),
     [gastosBase, pagosPorMes, mesIndex]
   );
   const [editandoGasto, setEditandoGasto] = useState(null); // "gastoId:campo"
@@ -849,6 +873,30 @@ export default function FinanzasFamiliares() {
     setGastosMensuales((prev) => prev.map((g) => (g.id === gastoId ? { ...g, [campo]: valor } : g)));
     supabase.from("gastos_mensuales").update({ [campo]: valor }).eq("id", gastoId).then(({ error }) => {
       if (error) console.error("Error actualizando gasto mensual:", error);
+    });
+  };
+
+  // Cambia el monto de UN solo mes de un gasto fijo (los demás meses siguen con el monto habitual).
+  // Si el valor queda igual al monto habitual, se borra el ajuste y ese mes vuelve a ser normal.
+  const guardarMontoGastoMes = (gastoId, valor) => {
+    const gasto = gastosBase.find((g) => g.id === gastoId);
+    if (!gasto) return;
+    const volverAlBase = valor === gasto.monto;
+    setGastosMensuales((prev) =>
+      prev.map((g) => {
+        if (g.id !== gastoId) return g;
+        const ajustes = { ...(g.ajustes || {}) };
+        if (volverAlBase) delete ajustes[mesIndex];
+        else ajustes[mesIndex] = valor;
+        return { ...g, ajustes };
+      })
+    );
+    const mes = mesIndex;
+    const consulta = volverAlBase
+      ? supabase.from("gastos_ajustes_mes").delete().eq("gasto_id", gastoId).eq("mes_index", mes)
+      : supabase.from("gastos_ajustes_mes").upsert({ gasto_id: gastoId, mes_index: mes, monto: valor, updated_at: new Date().toISOString() });
+    consulta.then(({ error }) => {
+      if (error) console.error("Error guardando el monto del mes:", error);
     });
   };
 
@@ -1202,6 +1250,35 @@ export default function FinanzasFamiliares() {
     });
   };
 
+  // Cambia el monto de UN solo mes de un cargo recurrente (los demás meses no se tocan).
+  // Si el valor queda igual al monto base, se borra el ajuste y ese mes vuelve a ser "normal".
+  // Los cargos en cuotas siguen igual que siempre (la cuota vale para todos los meses).
+  const actualizarMontoCargoMes = (tarjetaId, cargoId, mesIdx, valor) => {
+    const cargo = (cargosPorTarjeta[tarjetaId] || []).find((c) => c.id === cargoId);
+    if (!cargo) return;
+    if (cargo.cuotaTotal != null) {
+      actualizarCampoCargo(tarjetaId, cargoId, "monto", valor);
+      return;
+    }
+    const volverAlBase = valor === cargo.monto;
+    setCargosPorTarjeta((prev) => ({
+      ...prev,
+      [tarjetaId]: prev[tarjetaId].map((c) => {
+        if (c.id !== cargoId) return c;
+        const ajustes = { ...(c.ajustes || {}) };
+        if (volverAlBase) delete ajustes[mesIdx];
+        else ajustes[mesIdx] = valor;
+        return { ...c, ajustes };
+      }),
+    }));
+    const consulta = volverAlBase
+      ? supabase.from("cargos_ajustes_mes").delete().eq("cargo_id", cargoId).eq("mes_index", mesIdx)
+      : supabase.from("cargos_ajustes_mes").upsert({ cargo_id: cargoId, mes_index: mesIdx, monto: valor, updated_at: new Date().toISOString() });
+    consulta.then(({ error }) => {
+      if (error) console.error("Error guardando el monto del mes:", error);
+    });
+  };
+
   // Cada tabla de tarjeta guarda su propio contenedor scrolleable acá
   const refsTablas = useRef({});
 
@@ -1303,7 +1380,9 @@ export default function FinanzasFamiliares() {
   const datosComparativaMensual = mesesVista.map(({ m, i }) => ({
     mes: m.split(" ")[0],
     Ingresos: montoDelMes(sueldos.ariel.montosPorMes, i) + montoDelMes(sueldos.cielo.montosPorMes, i),
-    Gastos: gastosTarjetasEnMes(i) + gastosFijosMensuales,
+    Gastos:
+      gastosTarjetasEnMes(i) +
+      gastosBase.filter((g) => !g.esTarjeta).reduce((acc, g) => acc + (g.ajustes && g.ajustes[i] != null ? g.ajustes[i] : g.monto), 0),
   }));
 
   // ---- Seguridad: PIN de 4 dígitos ----
@@ -1527,7 +1606,7 @@ export default function FinanzasFamiliares() {
           defaultValue={g.monto}
           onBlur={(e) => {
             const n = Number(e.target.value);
-            if (!isNaN(n) && n >= 0) actualizarCampoGastoMensual(g.id, "monto", n);
+            if (e.target.value !== "" && !isNaN(n) && n >= 0) guardarMontoGastoMes(g.id, n);
             setEditandoGasto(null);
           }}
           onKeyDown={(e) => {
@@ -1548,6 +1627,9 @@ export default function FinanzasFamiliares() {
           title={g.esTarjeta ? "Se actualiza solo desde el saldo de la tarjeta" : "Tocar para editar"}
         >
           {fmt(g.esTarjeta ? totalTarjetaEnMes(cargosPorTarjeta[g.tarjetaId], mesIndex) : g.monto)}
+          {!g.esTarjeta && g.ajustes && g.ajustes[mesIndex] != null && (
+            <span title="Monto distinto al habitual solo este mes" className="inline-block w-1.5 h-1.5 rounded-full ml-1 align-middle" style={{ background: TOKENS.gold }} />
+          )}
           {!g.esTarjeta && (
             <Pencil size={11} className="inline-block ml-1 opacity-0 group-hover:opacity-40 transition-opacity align-middle" />
           )}
@@ -3704,11 +3786,11 @@ export default function FinanzasFamiliares() {
                                       <input
                                         autoFocus
                                         type="number" step="any" inputMode="decimal"
-                                        defaultValue={c.monto}
+                                        defaultValue={valor}
                                         onMouseDown={(e) => e.stopPropagation()}
                                         onBlur={(e) => {
                                           const n = Number(e.target.value);
-                                          if (!isNaN(n) && n >= 0) actualizarCampoCargo(t.id, c.id, "monto", n);
+                                          if (e.target.value !== "" && !isNaN(n) && n >= 0) actualizarMontoCargoMes(t.id, c.id, i, n);
                                           setEditando(null);
                                         }}
                                         onKeyDown={(e) => {
@@ -3730,6 +3812,9 @@ export default function FinanzasFamiliares() {
                                         title={esEditable ? "Tocar para editar" : undefined}
                                       >
                                         {fmt(valor)}
+                                        {c.cuotaTotal == null && c.ajustes && c.ajustes[i] != null && (
+                                          <span title="Monto distinto al habitual solo este mes" className="inline-block w-1.5 h-1.5 rounded-full ml-1 align-middle" style={{ background: TOKENS.gold }} />
+                                        )}
                                         {esEditable && (
                                           <Pencil size={10} className="inline-block ml-1 opacity-0 group-hover:opacity-40 transition-opacity align-middle" />
                                         )}
