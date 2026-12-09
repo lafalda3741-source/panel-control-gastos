@@ -1682,35 +1682,37 @@ export default function FinanzasFamiliares() {
           ))}
         </div>
 
-        {/* Teclado numérico */}
-        <div className="grid grid-cols-3 gap-4 w-full max-w-[280px]">
-          {["1", "2", "3", "4", "5", "6", "7", "8", "9"].map((d) => (
+        {/* Teclado numérico: botones redondos con número grande y letras chicas abajo */}
+        {(() => {
+          const LETRAS = { "1": "", "2": "ABC", "3": "DEF", "4": "GHI", "5": "JKL", "6": "MNO", "7": "PQRS", "8": "TUV", "9": "WXYZ", "0": "" };
+          const botonNumero = (d) => (
             <button
               key={d}
               onClick={() => ingresarDigitoPin(d)}
-              className="h-16 rounded-full text-xl font-medium ff-display flex items-center justify-center border transition-colors active:scale-95"
+              className="h-[76px] w-[76px] rounded-full flex flex-col items-center justify-center border transition-colors active:scale-95"
               style={{ background: TOKENS.surface, borderColor: TOKENS.surfaceBorder, color: TOKENS.text }}
+              aria-label={d}
             >
-              {d}
+              <span className="ff-display text-[28px] font-medium leading-none">{d}</span>
+              <span className="text-[10px] tracking-widest mt-1 h-3 leading-3" style={{ color: TOKENS.muted }}>{LETRAS[d]}</span>
             </button>
-          ))}
-          <div />
-          <button
-            onClick={() => ingresarDigitoPin("0")}
-            className="h-16 rounded-full text-xl font-medium ff-display flex items-center justify-center border transition-colors active:scale-95"
-            style={{ background: TOKENS.surface, borderColor: TOKENS.surfaceBorder, color: TOKENS.text }}
-          >
-            0
-          </button>
-          <button
-            onClick={borrarDigitoPin}
-            className="h-16 rounded-full flex items-center justify-center transition-colors active:scale-95"
-            style={{ color: TOKENS.muted }}
-            aria-label="Borrar"
-          >
-            <Delete size={20} />
-          </button>
-        </div>
+          );
+          return (
+            <div className="grid grid-cols-3 gap-x-5 gap-y-4 justify-items-center w-full max-w-[300px]">
+              {["1", "2", "3", "4", "5", "6", "7", "8", "9"].map(botonNumero)}
+              <button
+                onClick={borrarDigitoPin}
+                className="h-[76px] w-[76px] rounded-full flex items-center justify-center border transition-colors active:scale-95"
+                style={{ borderColor: TOKENS.surfaceBorder, color: TOKENS.muted }}
+                aria-label="Borrar"
+              >
+                <Delete size={22} />
+              </button>
+              {botonNumero("0")}
+              <div />
+            </div>
+          );
+        })()}
       </div>
     );
   }
